@@ -1,0 +1,63 @@
+{
+  "realm": "localaze",
+  "enabled": true,
+  "roles": {
+    "client": {
+      "localaze": [
+        {
+          "name": "localaze-user",
+          "description": "May use Localaze. Everything else is decided inside Localaze."
+        }
+      ]
+    }
+  },
+  "groups": [
+    {
+      "name": "Localaze Users",
+      "clientRoles": {
+        "localaze": [
+          "localaze-user"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "localaze",
+      "name": "Localaze",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "${LOCALAZE_ADDRESS}/*"
+      ],
+      "webOrigins": [
+        "${LOCALAZE_ADDRESS}"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "${LOCALAZE_ADDRESS}/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience localaze",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "localaze",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "displayName": "Localaze sign-in",
+  "bruteForceProtected": true,
+  "passwordPolicy": "length(12)"
+}

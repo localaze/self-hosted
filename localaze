@@ -1,0 +1,471 @@
+#!/usr/bin/env bash
+# The localaze command (LZ-100): installs, upgrades, backs up and looks after a
+# self-hosted Localaze in this folder. Run ./localaze help.
+#
+# Everything it knows lives beside it: .env (settings and secrets, readable by
+# its owner only), backups/, ca/. Upgrading replaces the package's files and
+# keeps those.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$HERE"
+ENV_FILE="$HERE/.env"
+PACKAGE_VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo 0.0.0)"
+RELEASES="${LOCALAZE_RELEASES:-https://github.com/localaze/self-hosted/releases}"
+RELEASES_API="${LOCALAZE_RELEASES_API:-https://api.github.com/repos/localaze/self-hosted/releases/latest}"
+
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+compose() { docker compose --project-directory "$HERE" -f "$HERE/docker-compose.yml" --env-file "$ENV_FILE" "$@"; }
+env_get() { [ -f "$ENV_FILE" ] && sed -n "s/^$1=//p" "$ENV_FILE" | tail -1 || true; }
+env_set() {
+  local key=$1 value=$2 tmp
+  tmp="$(mktemp "$HERE/.env.XXXXXX")"
+  if grep -q "^$key=" "$ENV_FILE"; then
+    awk -v k="$key" -v v="$value" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$ENV_FILE" > "$tmp"
+  else
+    cat "$ENV_FILE" > "$tmp"; printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  fi
+  chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"
+}
+secret() { od -An -tx1 -N "${1:-24}" /dev/urandom | tr -d ' \n'; }
+require_installed() { [ -f "$ENV_FILE" ] || die "not installed here yet: run ./localaze install"; }
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+version_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+
+# Reads an answer from the terminal even when this script was piped into a shell.
+ask() {
+  local prompt=$1 default=${2:-} answer
+  if [ "${NON_INTERACTIVE:-0}" = 1 ]; then printf '%s' "$default"; return; fi
+  if [ -n "$default" ]; then prompt="$prompt [$default]"; fi
+  printf '  %s: ' "$prompt" > /dev/tty
+  IFS= read -r answer < /dev/tty || true
+  printf '%s' "${answer:-$default}"
+}
+
+latest_version() {
+  curl -fsSL --max-time 10 "$RELEASES_API" 2>/dev/null | sed -n 's/.*"tag_name" *: *"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | head -1
+}
+
+wait_for() { # url seconds what
+  local _
+  for _ in $(seq 1 "$2"); do
+    if curl -fsS -o /dev/null --max-time 3 "$1" 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+local_url() { printf 'http://127.0.0.1:%s' "$(env_get HTTP_PORT)"; }
+
+# ── checks ────────────────────────────────────────────────────────────────
+
+preflight() {
+  bold "Checking this machine"
+  command -v docker >/dev/null || die "Docker is not installed: https://docs.docker.com/engine/install/"
+  docker info >/dev/null 2>&1 || die "Docker is installed but not usable by $(id -un): start it, or add $(id -un) to the docker group"
+  docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is missing: https://docs.docker.com/compose/install/linux/"
+  command -v curl >/dev/null || die "curl is needed"
+  ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null), $(docker compose version --short 2>/dev/null | sed 's/^/Compose /')"
+  if [ -r /proc/meminfo ]; then
+    local mem; mem=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
+    if [ "$mem" -lt 1800 ]; then warn "${mem} MB of memory; Localaze wants about 2 GB, 3 GB with the bundled Keycloak"; else ok "${mem} MB of memory"; fi
+  fi
+}
+
+port_free() {
+  ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# Sends the API a token naming the issuer but signed by no one. The API then
+# fetches the issuer's keys exactly as it will for a real sign-in, with its own
+# trust store: 401 means it reached them, 503 means it could not.
+check_sign_in_server() {
+  local issuer=$1 header payload code
+  enc() { printf '%s' "$1" | base64 | tr -d '\n=' | tr '/+' '_-'; }
+  header=$(enc '{"alg":"RS256","typ":"JWT","kid":"localaze-install-check"}')
+  payload=$(enc "{\"iss\":\"$issuer\",\"sub\":\"install-check\",\"exp\":4102444800}")
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $header.$payload.c2ln" "$(local_url)/api/v1/me")
+  case "$code" in
+    401) ok "the API reaches the sign-in server, $issuer"; return 0 ;;
+    503)
+      warn "the API cannot reach the sign-in server, $issuer"
+      local why; why=$(compose logs --since 2m api 2>/dev/null | grep -o -m1 -E 'PKIX path building failed|UnknownHostException[^ ]*|Connect(ion)? timed out|Connection refused|No subject alternative[^"]*' || true)
+      case "$why" in
+        PKIX*)          info "Its certificate comes from an authority the API does not trust. Put the organisation's root certificate (PEM) in $HERE/ca/ and run: ./localaze restart" ;;
+        UnknownHost*)   info "Its name does not resolve from this server. Check DNS, or the issuer address." ;;
+        *timed*|*refused*) info "No route to it from this server. Check the firewall or proxy between them." ;;
+        *)              info "See: ./localaze logs api" ;;
+      esac
+      return 1 ;;
+    *) warn "unexpected answer $code checking the sign-in server; see ./localaze logs api"; return 1 ;;
+  esac
+}
+
+# ── install ───────────────────────────────────────────────────────────────
+
+usage_install() {
+  cat <<'USAGE'
+./localaze install [options]          answers what is not given as an option
+
+  --address URL         the HTTPS address people will use, e.g. https://localaze.example.com
+  --port N              the port this server answers on, behind your HTTPS proxy (default 8080)
+  --sign-in MODE        oidc: your organisation's sign-in server
+                        keycloak: a Keycloak bundled here, served at <address>/auth
+                        evaluation: no sign-in, reachable from this machine only
+  --oidc-issuer URL     oidc: the issuer, exactly as tokens carry it
+  --oidc-client-id ID   oidc: the client registered for Localaze (default localaze)
+  --oidc-name TEXT      oidc: what the sign-in button calls it (default "Company account")
+  --oidc-role ROLE      oidc: a role a person must hold to use Localaze (optional)
+  --oidc-roles-claim C  oidc: where tokens carry roles (default resource_access.<client>.roles)
+  --oidc-trust-email    oidc: the server does not set email_verified; trust its addresses
+  --admin-email EMAIL   the first platform administrator
+  --licence KEY         a licence key; without one, 14 days of evaluation
+  --smtp-host HOST      a mail relay for invitations (optional; more in .env)
+  --version X.Y.Z       the Localaze version to run (default this package's)
+  --yes                 ask nothing; take the options and defaults
+USAGE
+}
+
+cmd_install() {
+  local address="" port="" mode="" issuer="" client="" name="" role="" claim="" trust=false admin="" licence="" smtp="" version="$PACKAGE_VERSION"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --address) address=$2; shift ;;
+      --port) port=$2; shift ;;
+      --sign-in) mode=$2; shift ;;
+      --oidc-issuer) issuer=$2; shift ;;
+      --oidc-client-id) client=$2; shift ;;
+      --oidc-name) name=$2; shift ;;
+      --oidc-role) role=$2; shift ;;
+      --oidc-roles-claim) claim=$2; shift ;;
+      --oidc-trust-email) trust=true ;;
+      --admin-email) admin=$2; shift ;;
+      --licence) licence=$2; shift ;;
+      --smtp-host) smtp=$2; shift ;;
+      --version) version=$2; shift ;;
+      --yes|-y) NON_INTERACTIVE=1 ;;
+      -h|--help) usage_install; return ;;
+      *) die "unknown option $1 (./localaze install --help)" ;;
+    esac
+    shift
+  done
+  [ -f "$ENV_FILE" ] && die "already installed here: use ./localaze upgrade, or remove .env to start again"
+  preflight
+
+  bold "About this installation"
+  [ -n "$mode" ] || mode=$(ask "How do people sign in? oidc (your sign-in server), keycloak (bundled), evaluation" oidc)
+  case "$mode" in oidc|keycloak|evaluation) ;; *) die "--sign-in is oidc, keycloak or evaluation, not '$mode'" ;; esac
+  [ -n "$port" ] || port=$(ask "Port this server answers on" 8080)
+  port_free "$port" || die "port $port is in use on this machine; choose another with --port"
+  if [ "$mode" = evaluation ]; then
+    address="http://localhost:$port"
+    info "Evaluation: no sign-in, reachable at $address from this machine only."
+  else
+    [ -n "$address" ] || address=$(ask "Address people will use (https://...)" "")
+    address="${address%/}"
+    case "$address" in
+      https://*) ;;
+      http://localhost*|http://127.0.0.1*) ;;
+      *) die "the address must be https:// — sign-in needs a secure page (browsers allow plain http only on localhost)" ;;
+    esac
+  fi
+
+  if [ "$mode" = oidc ]; then
+    [ -n "$issuer" ] || issuer=$(ask "Sign-in server issuer, e.g. https://sso.example.com/realms/main" "")
+    [ -n "$issuer" ] || die "the issuer is needed for oidc"
+    issuer="${issuer%/}"
+    [ -n "$client" ] || client=$(ask "Client id registered for Localaze" localaze)
+    [ -n "$name" ] || name=$(ask "What the sign-in button calls it" "Company account")
+    [ -n "$role" ] || role=$(ask "Role a person must hold (empty: anyone the server signs in)" "")
+    if [ -n "$role" ] && [ -z "$claim" ]; then claim=$(ask "Where tokens carry roles" "resource_access.$client.roles"); fi
+  fi
+  if [ "$mode" != evaluation ]; then
+    [ -n "$admin" ] || admin=$(ask "First administrator's email" "")
+    case "$admin" in *@*) ;; *) die "the first administrator's email is needed" ;; esac
+  fi
+  [ -n "$licence" ] || licence=$(ask "Licence key (empty: 14 days of evaluation)" "")
+  case "$licence" in ""|LZK1.*) ;; *) die "that is not a Localaze licence key; they start with LZK1." ;; esac
+  [ -n "$smtp" ] || smtp=$(ask "Mail relay host for invitations (empty: none)" "")
+
+  bold "Writing settings"
+  mkdir -p "$HERE/ca" "$HERE/backups"
+  local kc_admin=""
+  (
+    umask 077
+    {
+      echo "# Written by ./localaze install on $(date -u +%Y-%m-%d). Secrets: keep this file, and back it up."
+      echo "LOCALAZE_VERSION=$version"
+      echo "PUBLIC_BASE_URL=$address"
+      echo "HTTP_PORT=$port"
+      echo "BIND_ADDRESS=$([ "$mode" = evaluation ] && echo 127.0.0.1 || echo 0.0.0.0)"
+      echo "DB_PASSWORD=$(secret 24)"
+      echo "# Encrypts each project's AI provider key. Never change it: stored keys become unreadable."
+      echo "AI_ENCRYPTION_KEY=$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+      echo "LICENCE_KEY=$licence"
+      echo "PLATFORM_ADMINS=${admin:-admin-user}"
+      case "$mode" in
+        oidc)
+          echo "AUTH_PROVIDERS=oidc"
+          echo "AUTH_OIDC_ISSUER=$issuer"
+          echo "AUTH_OIDC_CLIENT_ID=$client"
+          echo "AUTH_OIDC_NAME=$name"
+          echo "AUTH_OIDC_REQUIRED_ROLE=$role"
+          echo "AUTH_OIDC_ROLES_CLAIM=$claim"
+          echo "AUTH_OIDC_TRUST_EMAIL=$trust" ;;
+        keycloak)
+          echo "COMPOSE_PROFILES=keycloak"
+          echo "AUTH_PROVIDERS=oidc"
+          echo "AUTH_OIDC_ISSUER=$address/auth/realms/localaze"
+          echo "AUTH_OIDC_CLIENT_ID=localaze"
+          echo "AUTH_OIDC_NAME=Localaze account"
+          echo "AUTH_OIDC_REQUIRED_ROLE=localaze-user"
+          echo "AUTH_OIDC_ROLES_CLAIM=resource_access.localaze.roles"
+          echo "AUTH_OIDC_JWK_SET_URI=http://keycloak:8080/auth/realms/localaze/protocol/openid-connect/certs"
+          echo "KEYCLOAK_DB_PASSWORD=$(secret 24)"
+          echo "KEYCLOAK_ADMIN_PASSWORD=$(secret 16)" ;;
+        evaluation)
+          echo "AUTH_PROVIDERS=" ;;
+      esac
+      echo "SPRING_MAIL_HOST=$smtp"
+      echo "SPRING_MAIL_PORT=587"
+      echo "SPRING_MAIL_USERNAME="
+      echo "SPRING_MAIL_PASSWORD="
+      echo "MAIL_FROM=Localaze <no-reply@$(printf '%s' "$address" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')>"
+    } > "$ENV_FILE"
+  )
+  ok ".env written, readable by $(id -un) only"
+
+  bold "Starting Localaze $version"
+  if [ -d "$HERE/images" ]; then
+    # The offline package (LZ-104): every image is in it, and no registry is asked.
+    info "loading images from the offline package..."
+    local image
+    for image in "$HERE"/images/*.tar; do docker load -q -i "$image" >/dev/null || die "could not load $image"; done
+    rm -rf "$HERE/images"
+    ok "images loaded"
+  elif [ "${LOCALAZE_SKIP_PULL:-0}" != 1 ]; then
+    compose pull --quiet || die "could not pull the images; for a network with no registry, use the offline package"
+  fi
+  compose up -d --remove-orphans
+  info "waiting for it to answer..."
+  wait_for "$(local_url)/health" 120 || die "the web server did not start; see ./localaze logs web"
+  wait_for "$(local_url)/api/v1/auth/config" 240 || die "the API did not start; see ./localaze logs api"
+  ok "running"
+
+  if [ "$mode" = keycloak ]; then
+    info "waiting for the bundled Keycloak..."
+    wait_for "$(local_url)/auth/realms/localaze/.well-known/openid-configuration" 240 || die "Keycloak did not start; see ./localaze logs keycloak"
+    kc_admin=$(keycloak_first_user "$admin")
+    ok "Keycloak ready, with an account for $admin"
+  fi
+  if [ "$mode" != evaluation ]; then
+    check_sign_in_server "$(env_get AUTH_OIDC_ISSUER)" || true
+  fi
+
+  bold "Localaze is installed"
+  if [ "$mode" = evaluation ]; then
+    info "Open $address on this machine and choose the test account."
+  else
+    info "1. Point your HTTPS proxy at this server's port $port, for $address"
+    case "$mode" in
+      oidc) info "2. Register $address/* as a redirect URI, post-logout URI and web origin on client '$client'" ;;
+      keycloak) info "2. Sign in as $admin with the temporary password $kc_admin — you will set your own"
+                info "   Add people at $address/auth/admin (realm localaze, group 'Localaze Users'); admin password in .env" ;;
+    esac
+    info "3. Sign in at $address as $admin, open Administration, and provision the first workspace"
+  fi
+  if [ -z "$licence" ]; then info "Evaluating for 14 days. Install a licence key with: ./localaze licence <key>"; fi
+  info "Back up with ./localaze backup — and keep .env with the backups."
+}
+
+# Creates the first administrator's account in the bundled Keycloak, with a
+# temporary password they replace at first sign-in, and prints that password.
+keycloak_first_user() {
+  local email=$1 password id gid
+  password="$(secret 6)-$(secret 6)"
+  kc() { compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@"; }
+  kc config credentials --server http://localhost:8080/auth --realm master --user admin --password "$(env_get KEYCLOAK_ADMIN_PASSWORD)" >/dev/null 2>&1
+  kc create users -r localaze -s username="$email" -s email="$email" -s emailVerified=true -s enabled=true \
+     -s 'requiredActions=["UPDATE_PASSWORD"]' >/dev/null 2>&1 || true
+  id=$(kc get users -r localaze -q username="$email" -q exact=true --fields id --format csv --noquotes | head -1 | tr -d '\r')
+  [ -n "$id" ] || die "could not create $email in Keycloak; see ./localaze logs keycloak"
+  kc set-password -r localaze --userid "$id" --new-password "$password" --temporary >/dev/null
+  gid=$(kc get groups -r localaze -q search="Localaze Users" -q exact=true --fields id --format csv --noquotes | head -1 | tr -d '\r')
+  kc update "users/$id/groups/$gid" -r localaze -s realm=localaze -s userId="$id" -s groupId="$gid" -n >/dev/null
+  printf '%s' "$password"
+}
+
+# ── day two ───────────────────────────────────────────────────────────────
+
+cmd_backup() {
+  require_installed
+  local dir=${1:-$HERE/backups} stamp file
+  stamp=$(date -u +%Y%m%d-%H%M%S)
+  # A dump is the whole database: readable by this account only.
+  umask 077
+  mkdir -p "$dir"
+  file="$dir/localaze-$stamp.dump"
+  compose exec -T db pg_dump -U localaze -Fc localaze > "$file" || { rm -f "$file"; die "the database dump failed"; }
+  ( umask 077; grep -E '^(AI_ENCRYPTION_KEY|LOCALAZE_VERSION)=' "$ENV_FILE" > "$dir/localaze-$stamp.keys" )
+  if compose ps --services --status running 2>/dev/null | grep -qx keycloak-db; then
+    compose exec -T keycloak-db pg_dump -U keycloak -Fc keycloak > "$dir/keycloak-$stamp.dump"
+    ok "Keycloak: $dir/keycloak-$stamp.dump"
+  fi
+  ok "database: $file ($(du -h "$file" | cut -f1))"
+  ok "its AI encryption key and version: $dir/localaze-$stamp.keys"
+  printf '%s\n' "$file" > "$dir/.last"
+}
+
+cmd_restore() {
+  require_installed
+  local file="" yes=0
+  while [ $# -gt 0 ]; do case "$1" in --yes|-y) yes=1 ;; *) file=$1 ;; esac; shift; done
+  [ -f "$file" ] || die "usage: ./localaze restore [--yes] <backups/localaze-....dump>"
+  warn "This replaces everything in Localaze's database with $file."
+  if [ "$yes" != 1 ]; then [ "$(ask "Type restore to go on" "")" = restore ] || die "nothing restored"; fi
+  compose stop api
+  # A fresh database, so the result is exactly the backup and nothing added since.
+  compose exec -T db psql -q -U localaze -d postgres -c "DROP DATABASE IF EXISTS localaze WITH (FORCE)" -c "CREATE DATABASE localaze OWNER localaze" \
+    || die "could not recreate the database; the API is stopped: ./localaze start"
+  compose exec -T db pg_restore -U localaze -d localaze --no-owner < "$file" || warn "pg_restore reported problems; check the data"
+  compose start api
+  wait_for "$(local_url)/api/v1/auth/config" 240 || die "the API did not come back; see ./localaze logs api"
+  ok "restored from $file"
+  local keys="${file%.dump}.keys"
+  if [ -f "$keys" ] && [ "$(sed -n 's/^AI_ENCRYPTION_KEY=//p' "$keys")" != "$(env_get AI_ENCRYPTION_KEY)" ]; then
+    warn "this backup was taken under another AI encryption key: copy it from $keys into .env, or stored AI provider keys stay unreadable"
+  fi
+}
+
+# Replaces the package's own files with another version's, keeping .env,
+# backups/ and ca/, and checks the download against the release's checksums.
+fetch_package() { # version [offline-file]
+  local version=$1 offline=${2:-} tmp archive
+  tmp=$(mktemp -d)
+  if [ -n "$offline" ]; then
+    archive=$offline
+  else
+    archive="$tmp/localaze-$version.tar.gz"
+    curl -fsSL --max-time 300 -o "$archive" "$RELEASES/download/v$version/localaze-$version.tar.gz" || die "could not download version $version"
+    curl -fsSL --max-time 30 -o "$tmp/SHA256SUMS" "$RELEASES/download/v$version/SHA256SUMS" || die "could not download the checksums for $version"
+    [ "$(grep " localaze-$version.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)" = "$(sha256 "$archive")" ] \
+      || die "the download does not match its checksum; nothing changed"
+  fi
+  mkdir -p "$tmp/x"
+  tar -xzf "$archive" -C "$tmp/x"
+  local root; root=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d | head -1)
+  [ -f "$root/docker-compose.yml" ] && [ -f "$root/localaze" ] || die "$archive is not a Localaze package"
+  if [ -d "$root/images" ]; then
+    info "loading images from the offline package..."
+    for image in "$root"/images/*.tar; do docker load -q -i "$image" >/dev/null; done
+  fi
+  for f in docker-compose.yml localaze README.md LICENSE VERSION keycloak; do
+    rm -rf "${HERE:?}/$f"; cp -R "$root/$f" "$HERE/$f"
+  done
+  chmod +x "$HERE/localaze"
+  rm -rf "$tmp"
+}
+
+cmd_upgrade() {
+  require_installed
+  local target="" offline=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --offline) offline=$2; shift ;;
+      --yes|-y) NON_INTERACTIVE=1 ;;
+      *) target=$1 ;;
+    esac
+    shift
+  done
+  local current; current=$(env_get LOCALAZE_VERSION)
+  if [ -n "$offline" ]; then
+    [ -f "$offline" ] || die "no such file: $offline"
+    target=$(tar -tzf "$offline" | grep -m1 '^[^/]*/VERSION$' | xargs -I{} tar -xzOf "$offline" {} | head -1)
+    [ -n "$target" ] || die "$offline is not a Localaze offline package"
+  fi
+  [ -n "$target" ] || target=$(latest_version)
+  [ -n "$target" ] || die "could not find the latest version; name one: ./localaze upgrade X.Y.Z"
+  target=${target#v}
+  if [ "$target" = "$current" ]; then ok "already on $current"; return; fi
+  version_gt "$target" "$current" || die "$target is older than $current. Going back is a restore: ./localaze restore <a backup taken on $target>"
+  bold "Upgrading $current → $target"
+  cmd_backup
+  fetch_package "$target" "$offline"
+  env_set LOCALAZE_VERSION "$target"
+  if [ -z "$offline" ] && [ "${LOCALAZE_SKIP_PULL:-0}" != 1 ]; then compose pull --quiet; fi
+  compose up -d --remove-orphans --pull never
+  wait_for "$(local_url)/api/v1/auth/config" 300 || die "the API did not come back on $target; see ./localaze logs api. To go back: set LOCALAZE_VERSION=$current in .env and ./localaze restore $(cat "$HERE/backups/.last")"
+  ok "running $target; the database was migrated as it started"
+}
+
+cmd_licence() {
+  require_installed
+  local key=${1:-}
+  case "$key" in LZK1.*) ;; *) die "usage: ./localaze licence LZK1.... (a key from the Localaze website)" ;; esac
+  env_set LICENCE_KEY "$key"
+  compose up -d api
+  wait_for "$(local_url)/api/v1/auth/config" 240 || die "the API did not come back; see ./localaze logs api"
+  ok "licence key installed; Administration → Licence shows its holder and expiry"
+}
+
+cmd_status() {
+  require_installed
+  bold "Localaze $(env_get LOCALAZE_VERSION) at $(env_get PUBLIC_BASE_URL)"
+  compose ps --format 'table {{.Service}}\t{{.Status}}'
+  if curl -fsS -o /dev/null --max-time 3 "$(local_url)/api/v1/auth/config"; then ok "answering on port $(env_get HTTP_PORT)"; else warn "not answering on port $(env_get HTTP_PORT)"; fi
+  [ -n "$(env_get LICENCE_KEY)" ] && ok "licence key set in .env" || info "no licence key in .env (one pasted on Administration → Licence also counts)"
+}
+
+cmd_check_update() {
+  local latest current
+  current=$(env_get LOCALAZE_VERSION); current=${current:-$PACKAGE_VERSION}
+  latest=$(latest_version)
+  [ -n "$latest" ] || die "could not reach $RELEASES"
+  if version_gt "$latest" "$current"; then
+    ok "$latest is available (running $current): ./localaze upgrade $latest"
+    info "What changed: $RELEASES/tag/v$latest"
+  else
+    ok "up to date ($current)"
+  fi
+}
+
+usage() {
+  cat <<USAGE
+Localaze self-hosted, package $PACKAGE_VERSION
+
+  ./localaze install            set up and start, answering a few questions (--help for options)
+  ./localaze status             what is running
+  ./localaze logs [service]     follow the logs: api, web, db, keycloak
+  ./localaze restart [service]  restart, after editing .env or adding a certificate to ca/
+  ./localaze stop | start       stop or start everything
+  ./localaze licence <key>      install a licence key
+  ./localaze backup [folder]    dump the database, with its AI encryption key
+  ./localaze restore <file>     restore a dump (--yes to skip the question)
+  ./localaze upgrade [X.Y.Z]    back up, then move to a newer version (default the latest)
+                                --offline <file> for the offline package
+  ./localaze check-update       is there a newer version? (the only command that contacts the internet unasked)
+  ./localaze version
+USAGE
+}
+
+case "${1:-help}" in
+  install) shift; cmd_install "$@" ;;
+  status) cmd_status ;;
+  logs) shift; require_installed; compose logs -f --tail=200 "$@" ;;
+  restart) shift; require_installed; if [ $# -gt 0 ]; then compose up -d --force-recreate "$@"; else compose up -d --force-recreate; fi ;;
+  stop) require_installed; compose stop ;;
+  start) require_installed; compose up -d ;;
+  licence|license) shift; cmd_licence "$@" ;;
+  backup) shift; cmd_backup "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
+  upgrade) shift; cmd_upgrade "$@" ;;
+  check-update) cmd_check_update ;;
+  version|--version) echo "package $PACKAGE_VERSION, running $(env_get LOCALAZE_VERSION)" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 64 ;;
+esac
