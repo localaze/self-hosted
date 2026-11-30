@@ -79,6 +79,9 @@ services:
       BRAND_LOGO_MARK_ASPECT: ${BRAND_LOGO_MARK_ASPECT:-}
       BRAND_LOGO_TINT: ${BRAND_LOGO_TINT:-}
       BRAND_FAVICON_URL: ${BRAND_FAVICON_URL:-}
+      # An installation of its own opens the app at /, not the product's public
+      # landing page.
+      BRAND_LANDING_PAGE: ${BRAND_LANDING_PAGE:-false}
 
   # ── bundled sign-in (LZ-103), profile keycloak ──────────────────────────
 

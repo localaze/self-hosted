@@ -71,10 +71,30 @@ preflight() {
   docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is missing: https://docs.docker.com/compose/install/linux/"
   command -v curl >/dev/null || die "curl is needed"
   ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null), $(docker compose version --short 2>/dev/null | sed 's/^/Compose /')"
+  case "$(machine_arch)" in
+    amd64|arm64) ok "$(machine_arch) processor" ;;
+    *) die "Localaze's images are built for amd64 and arm64 processors, and this one is $(uname -m)" ;;
+  esac
   if [ -r /proc/meminfo ]; then
     local mem; mem=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
     if [ "$mem" -lt 1800 ]; then warn "${mem} MB of memory; Localaze wants about 2 GB, 3 GB with the bundled Keycloak"; else ok "${mem} MB of memory"; fi
   fi
+}
+
+# This machine's CPU as image platforms name it. Images exist for amd64 and arm64.
+machine_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) uname -m ;;
+  esac
+}
+
+# An offline package carries one CPU's images, named in its ARCH file.
+check_offline_arch() { # package-root
+  [ -f "$1/ARCH" ] || return 0
+  local want have; want=$(cat "$1/ARCH"); have=$(machine_arch)
+  [ "$want" = "$have" ] || die "this offline package is for $want and this machine is $have: use localaze-offline-X.Y.Z-$have.tar.gz"
 }
 
 port_free() {
@@ -156,6 +176,7 @@ cmd_install() {
   done
   [ -f "$ENV_FILE" ] && die "already installed here: use ./localaze upgrade, or remove .env to start again"
   preflight
+  if [ -d "$HERE/images" ]; then check_offline_arch "$HERE"; fi
 
   bold "About this installation"
   [ -n "$mode" ] || mode=$(ask "How do people sign in? oidc (your sign-in server), keycloak (bundled), evaluation" oidc)
@@ -361,6 +382,7 @@ fetch_package() { # version [offline-file]
   local root; root=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d | head -1)
   [ -f "$root/docker-compose.yml" ] && [ -f "$root/localaze" ] || die "$archive is not a Localaze package"
   if [ -d "$root/images" ]; then
+    check_offline_arch "$root"
     info "loading images from the offline package..."
     for image in "$root"/images/*.tar; do docker load -q -i "$image" >/dev/null; done
   fi

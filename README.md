@@ -9,7 +9,8 @@ package runs it with Docker Compose and looks after it with one command,
 
 - A Linux server with Docker Engine and the Compose plugin, about 2 GB of
   memory (3 GB with the bundled Keycloak) and disk for the database and its
-  backups.
+  backups. Intel/AMD (amd64) and ARM (arm64) processors are both supported:
+  Docker pulls the right images by itself.
 - An HTTPS address in front of it, such as your reverse proxy or load balancer
   forwarding to the server's port. **Sign-in needs HTTPS**: browsers allow the
   secure sign-in flow only on `https://` pages and on `localhost`.
@@ -96,10 +97,13 @@ you run them.
 
 ## Without a registry
 
-Where the server reaches neither GitHub nor `ghcr.io`, download
-`localaze-offline-X.Y.Z.tar.gz`, which carries every image, check it against
-`SHA256SUMS`, carry it in, unpack it, and run `./localaze install`; later
-versions go in with `./localaze upgrade --offline localaze-offline-X.Y.Z.tar.gz`.
+Where the server reaches neither GitHub nor `ghcr.io`, download the offline
+package for its processor, which carries every image:
+`localaze-offline-X.Y.Z-amd64.tar.gz` for Intel/AMD, `-arm64.tar.gz` for ARM
+(`uname -m` says `x86_64` or `aarch64`). Check it against `SHA256SUMS`, carry it
+in, unpack it, and run `./localaze install`; later versions go in with
+`./localaze upgrade --offline localaze-offline-X.Y.Z-amd64.tar.gz` (or `-arm64`).
+`./localaze` refuses a package built for the other processor.
 
 ## Checking what you run
 
