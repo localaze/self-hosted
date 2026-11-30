@@ -347,6 +347,14 @@ cmd_restore() {
   local file="" yes=0
   while [ $# -gt 0 ]; do case "$1" in --yes|-y) yes=1 ;; *) file=$1 ;; esac; shift; done
   [ -f "$file" ] || die "usage: ./localaze restore [--yes] <backups/localaze-....dump>"
+  # Checked before anything is dropped: with the bundled Keycloak, backups/ also
+  # holds keycloak-*.dump, and restoring that here would leave Localaze empty.
+  local listing
+  listing=$(compose exec -T db pg_restore --list < "$file" 2>/dev/null || true)
+  case "$listing" in
+    *" TABLE public workspace "*) ;;
+    *) die "$file is not a Localaze database backup (a localaze-....dump from ./localaze backup); nothing changed" ;;
+  esac
   warn "This replaces everything in Localaze's database with $file."
   if [ "$yes" != 1 ]; then [ "$(ask "Type restore to go on" "")" = restore ] || die "nothing restored"; fi
   compose stop api
