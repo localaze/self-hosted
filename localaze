@@ -3,8 +3,8 @@
 # self-hosted Localaze in this folder. Run ./localaze help.
 #
 # Everything it knows lives beside it: .env (settings and secrets, readable by
-# its owner only), backups/, ca/. Upgrading replaces the package's files and
-# keeps those.
+# its owner only), backups/, keys/ (each backup's AI encryption key), ca/.
+# Upgrading replaces the package's files and keeps those.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +13,8 @@ ENV_FILE="$HERE/.env"
 PACKAGE_VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo 0.0.0)"
 RELEASES="${LOCALAZE_RELEASES:-https://github.com/localaze/self-hosted/releases}"
 RELEASES_API="${LOCALAZE_RELEASES_API:-https://api.github.com/repos/localaze/self-hosted/releases/latest}"
+# Who may have signed a release: this project's release pipeline on GitLab.
+SIGNER='^https://gitlab\.com/aaset355/localaze//'
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
@@ -61,6 +63,19 @@ wait_for() { # url seconds what
 }
 
 local_url() { printf 'http://127.0.0.1:%s' "$(env_get HTTP_PORT)"; }
+
+with_keycloak() { case ",$(env_get COMPOSE_PROFILES)," in *,keycloak,*) return 0 ;; *) return 1 ;; esac; }
+
+# Refuses to start what .env cannot run safely. The bundled Keycloak with an
+# empty admin or database password would start with no admin, or a database
+# anyone on its network could open.
+require_settings() {
+  if with_keycloak; then
+    [ -n "$(env_get KEYCLOAK_ADMIN_PASSWORD)" ] || die "KEYCLOAK_ADMIN_PASSWORD is empty in .env; set a long random one (the bundled Keycloak needs it)"
+    [ -n "$(env_get KEYCLOAK_DB_PASSWORD)" ] || die "KEYCLOAK_DB_PASSWORD is empty in .env; set a long random one"
+  fi
+  return 0
+}
 
 # ── checks ────────────────────────────────────────────────────────────────
 
@@ -212,9 +227,13 @@ cmd_install() {
   [ -n "$licence" ] || licence=$(ask "Licence key (empty: 14 days of evaluation)" "")
   case "$licence" in ""|LZK1.*) ;; *) die "that is not a Localaze licence key; they start with LZK1." ;; esac
   [ -n "$smtp" ] || smtp=$(ask "Mail relay host for invitations (empty: none)" "")
+  local kc_port=8180
+  if [ "$mode" = keycloak ]; then
+    port_free "$kc_port" || die "port $kc_port, for the Keycloak admin console on this machine, is in use"
+  fi
 
   bold "Writing settings"
-  mkdir -p "$HERE/ca" "$HERE/backups"
+  mkdir -p "$HERE/ca" "$HERE/backups" "$HERE/keys"
   local kc_admin=""
   (
     umask 077
@@ -248,9 +267,12 @@ cmd_install() {
           echo "AUTH_OIDC_ROLES_CLAIM=resource_access.localaze.roles"
           echo "AUTH_OIDC_JWK_SET_URI=http://keycloak:8080/auth/realms/localaze/protocol/openid-connect/certs"
           echo "KEYCLOAK_DB_PASSWORD=$(secret 24)"
-          echo "KEYCLOAK_ADMIN_PASSWORD=$(secret 16)" ;;
+          echo "KEYCLOAK_ADMIN_PASSWORD=$(secret 16)"
+          echo "# The admin console, on this machine only: ./localaze keycloak-admin"
+          echo "KEYCLOAK_ADMIN_PORT=$kc_port" ;;
         evaluation)
-          echo "AUTH_PROVIDERS=" ;;
+          echo "AUTH_PROVIDERS="
+          echo "AUTH_DEV_IDENTITY=true" ;;
       esac
       echo "SPRING_MAIL_HOST=$smtp"
       echo "SPRING_MAIL_PORT=587"
@@ -261,6 +283,7 @@ cmd_install() {
   )
   ok ".env written, readable by $(id -un) only"
 
+  require_settings
   bold "Starting Localaze $version"
   if [ -d "$HERE/images" ]; then
     # The offline package (LZ-104): every image is in it, and no registry is asked.
@@ -282,6 +305,7 @@ cmd_install() {
     info "waiting for the bundled Keycloak..."
     wait_for "$(local_url)/auth/realms/localaze/.well-known/openid-configuration" 240 || die "Keycloak did not start; see ./localaze logs keycloak"
     kc_admin=$(keycloak_first_user "$admin")
+    keycloak_admin_local >/dev/null || true
     ok "Keycloak ready, with an account for $admin"
   fi
   if [ "$mode" != evaluation ]; then
@@ -296,12 +320,13 @@ cmd_install() {
     case "$mode" in
       oidc) info "2. Register $address/* as a redirect URI, post-logout URI and web origin on client '$client'" ;;
       keycloak) info "2. Sign in as $admin with the temporary password $kc_admin — you will set your own"
-                info "   Add people at $address/auth/admin (realm localaze, group 'Localaze Users'); admin password in .env" ;;
+                info "   Add people in Keycloak's admin console (realm localaze, group 'Localaze Users'): ./localaze keycloak-admin" ;;
     esac
     info "3. Sign in at $address as $admin, open Administration, and provision the first workspace"
   fi
   if [ -z "$licence" ]; then info "Evaluating for 14 days. Install a licence key with: ./localaze licence <key>"; fi
-  info "Back up with ./localaze backup — and keep .env with the backups."
+  info "Back up with ./localaze backup. Keep .env and keys/ somewhere other than the backups;"
+  info "set BACKUP_AGE_RECIPIENT in .env to encrypt them (README, Backups)."
 }
 
 # Creates the first administrator's account in the bundled Keycloak, with a
@@ -321,36 +346,101 @@ keycloak_first_user() {
   printf '%s' "$password"
 }
 
+# Points the master realm, where Keycloak's own administrators sign in, at the
+# admin port on this machine, so the admin console works there. The public
+# address never serves it.
+keycloak_admin_local() {
+  local port; port=$(env_get KEYCLOAK_ADMIN_PORT); port=${port:-8180}
+  kc() { compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@"; }
+  kc config credentials --server http://localhost:8080/auth --realm master --user admin --password "$(env_get KEYCLOAK_ADMIN_PASSWORD)" >/dev/null 2>&1 \
+    || { warn "could not sign in to Keycloak as admin; see ./localaze logs keycloak"; return 1; }
+  kc update realms/master -s "attributes.frontendUrl=http://localhost:$port/auth" >/dev/null \
+    || { warn "could not point Keycloak's admin sign-in at port $port"; return 1; }
+  printf '%s' "$port"
+}
+
+cmd_keycloak_admin() {
+  require_installed
+  with_keycloak || die "this installation does not run the bundled Keycloak"
+  local port
+  port=$(keycloak_admin_local) || die "Keycloak's admin console could not be set up; is it running? ./localaze status"
+  bold "Keycloak's admin console answers on this machine only"
+  info "From your own computer: ssh -L $port:127.0.0.1:$port <this server>"
+  info "Then open http://localhost:$port/auth/admin/ and sign in as admin;"
+  info "the password is KEYCLOAK_ADMIN_PASSWORD in $ENV_FILE."
+  info "People are in realm localaze; group 'Localaze Users' lets them use Localaze."
+}
+
 # ── day two ───────────────────────────────────────────────────────────────
+
+# The age recipients backups are encrypted to: BACKUP_AGE_RECIPIENT, from the
+# environment or .env, one or more age public keys (age1...) separated by
+# commas or spaces. Fills seal_args with `-r <key>` pairs; empty when unset.
+age_recipients() {
+  local value key
+  seal_args=()
+  value=${BACKUP_AGE_RECIPIENT:-$(env_get BACKUP_AGE_RECIPIENT)}
+  for key in ${value//,/ }; do
+    [[ "$key" =~ ^age1[0-9a-z]{20,}$ ]] || die "BACKUP_AGE_RECIPIENT holds '$key', which is not an age public key (age1...)"
+    seal_args+=(-r "$key")
+  done
+}
 
 cmd_backup() {
   require_installed
-  local dir=${1:-$HERE/backups} stamp file
+  local dir=${1:-$HERE/backups} keys_dir=${LOCALAZE_KEYS_DIR:-$HERE/keys} stamp file ext=""
+  local -a seal_args=()
+  age_recipients
+  if [ ${#seal_args[@]} -gt 0 ]; then
+    command -v age >/dev/null || die "BACKUP_AGE_RECIPIENT is set, so backups are encrypted, but age is not installed: https://github.com/FiloSottile/age#installation"
+    ext=.age
+  fi
+  # Encrypted to BACKUP_AGE_RECIPIENT when it is set; as it is otherwise.
+  seal() { if [ ${#seal_args[@]} -gt 0 ]; then age "${seal_args[@]}"; else cat; fi; }
   stamp=$(date -u +%Y%m%d-%H%M%S)
   # A dump is the whole database: readable by this account only.
   umask 077
-  mkdir -p "$dir"
-  file="$dir/localaze-$stamp.dump"
-  compose exec -T db pg_dump -U localaze -Fc localaze > "$file" || { rm -f "$file"; die "the database dump failed"; }
-  ( umask 077; grep -E '^(AI_ENCRYPTION_KEY|LOCALAZE_VERSION)=' "$ENV_FILE" > "$dir/localaze-$stamp.keys" )
+  mkdir -p "$dir" "$keys_dir"
+  file="$dir/localaze-$stamp.dump$ext"
+  compose exec -T db pg_dump -U localaze -Fc localaze | seal > "$file" || { rm -f "$file"; die "the database dump failed"; }
+  # The AI encryption key goes in a folder of its own, not beside the dumps: a
+  # copy of backups/ alone must not carry the key that opens what is in it.
+  grep -E '^(AI_ENCRYPTION_KEY|LOCALAZE_VERSION)=' "$ENV_FILE" | seal > "$keys_dir/localaze-$stamp.keys$ext"
   if compose ps --services --status running 2>/dev/null | grep -qx keycloak-db; then
-    compose exec -T keycloak-db pg_dump -U keycloak -Fc keycloak > "$dir/keycloak-$stamp.dump"
-    ok "Keycloak: $dir/keycloak-$stamp.dump"
+    compose exec -T keycloak-db pg_dump -U keycloak -Fc keycloak | seal > "$dir/keycloak-$stamp.dump$ext"
+    ok "Keycloak: $dir/keycloak-$stamp.dump$ext"
   fi
-  ok "database: $file ($(du -h "$file" | cut -f1))"
-  ok "its AI encryption key and version: $dir/localaze-$stamp.keys"
+  ok "database: $file ($(du -h "$file" | cut -f1))${ext:+, encrypted with age}"
+  ok "its AI encryption key and version: $keys_dir/localaze-$stamp.keys$ext (keep a copy away from the backups)"
   printf '%s\n' "$file" > "$dir/.last"
 }
 
 cmd_restore() {
   require_installed
-  local file="" yes=0
-  while [ $# -gt 0 ]; do case "$1" in --yes|-y) yes=1 ;; *) file=$1 ;; esac; shift; done
-  [ -f "$file" ] || die "usage: ./localaze restore [--yes] <backups/localaze-....dump>"
+  local file="" yes=0 identity=${LOCALAZE_AGE_IDENTITY:-} dump plain=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) yes=1 ;;
+      --identity) identity=${2:-}; shift ;;
+      *) file=$1 ;;
+    esac
+    shift
+  done
+  [ -f "$file" ] || die "usage: ./localaze restore [--yes] [--identity <age identity file>] <backups/localaze-....dump[.age]>"
+  dump=$file
+  if [[ "$file" == *.age ]]; then
+    [ -f "$identity" ] || die "$file is encrypted: ./localaze restore --identity <the age identity file for BACKUP_AGE_RECIPIENT> $file"
+    command -v age >/dev/null || die "age is needed to decrypt $file: https://github.com/FiloSottile/age#installation"
+    plain=$(mktemp "$HERE/.restore.XXXXXX")
+    # shellcheck disable=SC2064  # the path is fixed now, on purpose
+    trap "rm -f '$plain'" EXIT
+    age -d -i "$identity" -o "$plain" "$file" || die "could not decrypt $file with $identity; nothing changed"
+    dump=$plain
+  fi
   # Checked before anything is dropped: with the bundled Keycloak, backups/ also
   # holds keycloak-*.dump, and restoring that here would leave Localaze empty.
   local listing
-  listing=$(compose exec -T db pg_restore --list < "$file" 2>/dev/null || true)
+  listing=$(compose exec -T db pg_restore --list < "$dump" 2>/dev/null || true)
   case "$listing" in
     *" TABLE public workspace "*) ;;
     *) die "$file is not a Localaze database backup (a localaze-....dump from ./localaze backup); nothing changed" ;;
@@ -361,13 +451,52 @@ cmd_restore() {
   # A fresh database, so the result is exactly the backup and nothing added since.
   compose exec -T db psql -q -U localaze -d postgres -c "DROP DATABASE IF EXISTS localaze WITH (FORCE)" -c "CREATE DATABASE localaze OWNER localaze" \
     || die "could not recreate the database; the API is stopped: ./localaze start"
-  compose exec -T db pg_restore -U localaze -d localaze --no-owner < "$file" || warn "pg_restore reported problems; check the data"
+  compose exec -T db pg_restore -U localaze -d localaze --no-owner < "$dump" || warn "pg_restore reported problems; check the data"
   compose start api
   wait_for "$(local_url)/api/v1/auth/config" 240 || die "the API did not come back; see ./localaze logs api"
   ok "restored from $file"
-  local keys="${file%.dump}.keys"
-  if [ -f "$keys" ] && [ "$(sed -n 's/^AI_ENCRYPTION_KEY=//p' "$keys")" != "$(env_get AI_ENCRYPTION_KEY)" ]; then
-    warn "this backup was taken under another AI encryption key: copy it from $keys into .env, or stored AI provider keys stay unreadable"
+  restore_check_key "$file" "$identity"
+}
+
+# Warns when the restored database was taken under another AI encryption key
+# than .env holds, from the .keys file its backup wrote (in keys/, or beside
+# the dump for backups taken before that folder existed).
+restore_check_key() { # dump-file identity
+  local base keys_dir=${LOCALAZE_KEYS_DIR:-$HERE/keys} candidate saved=""
+  base=$(basename "$1"); base=${base%.age}; base=${base%.dump}
+  for candidate in "$keys_dir/$base.keys" "$keys_dir/$base.keys.age" "$(dirname "$1")/$base.keys"; do
+    [ -f "$candidate" ] || continue
+    if [[ "$candidate" == *.age ]]; then
+      [ -f "$2" ] || continue
+      saved=$(age -d -i "$2" "$candidate" 2>/dev/null | sed -n 's/^AI_ENCRYPTION_KEY=//p')
+    else
+      saved=$(sed -n 's/^AI_ENCRYPTION_KEY=//p' "$candidate")
+    fi
+    if [ -n "$saved" ] && [ "$saved" != "$(env_get AI_ENCRYPTION_KEY)" ]; then
+      warn "this backup was taken under another AI encryption key: copy it from $candidate into .env, or stored AI provider keys stay unreadable"
+    fi
+    return 0
+  done
+}
+
+# Checks a release's SHA256SUMS against the signature its pipeline made, where
+# cosign is installed; otherwise says that only the checksum is checked.
+# LOCALAZE_REQUIRE_SIGNATURE=1 makes a missing cosign an error;
+# LOCALAZE_ALLOW_UNSIGNED=1 accepts a release from before signing began.
+verify_signature() { # sums-file bundle-url
+  if command -v cosign >/dev/null && ! curl -fsL --max-time 30 -o "$1.sigstore.json" "$2"; then
+    [ "${LOCALAZE_ALLOW_UNSIGNED:-0}" = 1 ] \
+      || die "this release carries no signature (SHA256SUMS.sigstore.json); nothing changed. Releases before signing began have none: LOCALAZE_ALLOW_UNSIGNED=1 accepts one on its checksum alone"
+    warn "LOCALAZE_ALLOW_UNSIGNED=1: this release is unsigned, so only the checksum is checked"
+  elif command -v cosign >/dev/null; then
+    cosign verify-blob --bundle "$1.sigstore.json" --certificate-identity-regexp "$SIGNER" \
+      --certificate-oidc-issuer https://gitlab.com "$1" >/dev/null 2>&1 \
+      || die "the checksums' signature does not verify: this is not a release Localaze published; nothing changed"
+    ok "signature checked: published by Localaze's release pipeline"
+  elif [ "${LOCALAZE_REQUIRE_SIGNATURE:-0}" = 1 ]; then
+    die "cosign is not installed, and LOCALAZE_REQUIRE_SIGNATURE=1 asks for the signature to be checked"
+  else
+    warn "cosign is not installed, so only the checksum is checked, not who published it"
   fi
 }
 
@@ -382,6 +511,7 @@ fetch_package() { # version [offline-file]
     archive="$tmp/localaze-$version.tar.gz"
     curl -fsSL --max-time 300 -o "$archive" "$RELEASES/download/v$version/localaze-$version.tar.gz" || die "could not download version $version"
     curl -fsSL --max-time 30 -o "$tmp/SHA256SUMS" "$RELEASES/download/v$version/SHA256SUMS" || die "could not download the checksums for $version"
+    verify_signature "$tmp/SHA256SUMS" "$RELEASES/download/v$version/SHA256SUMS.sigstore.json"
     [ "$(grep " localaze-$version.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)" = "$(sha256 "$archive")" ] \
       || die "the download does not match its checksum; nothing changed"
   fi
@@ -424,12 +554,26 @@ cmd_upgrade() {
   if [ "$target" = "$current" ]; then ok "already on $current"; return; fi
   version_gt "$target" "$current" || die "$target is older than $current. Going back is a restore: ./localaze restore <a backup taken on $target>"
   bold "Upgrading $current → $target"
+  require_settings
+  if with_keycloak && [ -z "$(env_get KEYCLOAK_ADMIN_PORT)" ]; then
+    # From this version Keycloak's admin console answers on this machine only,
+    # on its own port, rather than on the public address.
+    port_free 8180 || die "port 8180, now used for Keycloak's admin console on this machine, is in use: set KEYCLOAK_ADMIN_PORT=<a free port> in .env and run the upgrade again"
+    env_set KEYCLOAK_ADMIN_PORT 8180
+  fi
   cmd_backup
   fetch_package "$target" "$offline"
   env_set LOCALAZE_VERSION "$target"
+  # An evaluation install (no sign-in) predating the explicit opt-in would no longer start.
+  if [ -z "$(env_get AUTH_PROVIDERS)" ] && [ -z "$(env_get AUTH_DEV_IDENTITY)" ]; then env_set AUTH_DEV_IDENTITY true; fi
   if [ -z "$offline" ] && [ "${LOCALAZE_SKIP_PULL:-0}" != 1 ]; then compose pull --quiet; fi
   compose up -d --remove-orphans --pull never
   wait_for "$(local_url)/api/v1/auth/config" 300 || die "the API did not come back on $target; see ./localaze logs api. To go back: set LOCALAZE_VERSION=$current in .env and ./localaze restore $(cat "$HERE/backups/.last")"
+  if with_keycloak; then
+    if wait_for "$(local_url)/auth/realms/localaze/.well-known/openid-configuration" 240 && keycloak_admin_local >/dev/null; then
+      info "Keycloak's admin console is now on this machine only: ./localaze keycloak-admin"
+    fi
+  fi
   ok "running $target; the database was migrated as it started"
 }
 
@@ -438,6 +582,7 @@ cmd_licence() {
   local key=${1:-}
   case "$key" in LZK1.*) ;; *) die "usage: ./localaze licence LZK1.... (a key from the Localaze website)" ;; esac
   env_set LICENCE_KEY "$key"
+  require_settings
   compose up -d api
   wait_for "$(local_url)/api/v1/auth/config" 240 || die "the API did not come back; see ./localaze logs api"
   ok "licence key installed; Administration → Licence shows its holder and expiry"
@@ -474,10 +619,13 @@ Localaze self-hosted, package $PACKAGE_VERSION
   ./localaze restart [service]  restart, after editing .env or adding a certificate to ca/
   ./localaze stop | start       stop or start everything
   ./localaze licence <key>      install a licence key
-  ./localaze backup [folder]    dump the database, with its AI encryption key
-  ./localaze restore <file>     restore a dump (--yes to skip the question)
+  ./localaze backup [folder]    dump the database; its AI encryption key goes to keys/
+                                (encrypted with age when BACKUP_AGE_RECIPIENT is set)
+  ./localaze restore <file>     restore a dump (--yes to skip the question,
+                                --identity <age key file> for an encrypted one)
   ./localaze upgrade [X.Y.Z]    back up, then move to a newer version (default the latest)
                                 --offline <file> for the offline package
+  ./localaze keycloak-admin     how to reach the bundled Keycloak's admin console (this machine only)
   ./localaze check-update       is there a newer version? (the only command that contacts the internet unasked)
   ./localaze version
 USAGE
@@ -487,9 +635,10 @@ case "${1:-help}" in
   install) shift; cmd_install "$@" ;;
   status) cmd_status ;;
   logs) shift; require_installed; compose logs -f --tail=200 "$@" ;;
-  restart) shift; require_installed; if [ $# -gt 0 ]; then compose up -d --force-recreate "$@"; else compose up -d --force-recreate; fi ;;
+  restart) shift; require_installed; require_settings; if [ $# -gt 0 ]; then compose up -d --force-recreate "$@"; else compose up -d --force-recreate; fi ;;
   stop) require_installed; compose stop ;;
-  start) require_installed; compose up -d ;;
+  start) require_installed; require_settings; compose up -d ;;
+  keycloak-admin) cmd_keycloak_admin ;;
   licence|license) shift; cmd_licence "$@" ;;
   backup) shift; cmd_backup "$@" ;;
   restore) shift; cmd_restore "$@" ;;

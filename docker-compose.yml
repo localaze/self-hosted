@@ -6,13 +6,20 @@
 # here. The bundled Keycloak (LZ-103) runs only with the keycloak profile, which
 # `localaze install` turns on when chosen (COMPOSE_PROFILES in .env).
 
+# Third-party images carry exact tags but no digests, unlike the rest of the
+# repository: the offline package saves them with `docker save` and a server
+# loads them with `docker load`, which does not keep a digest on Docker's
+# classic image store, so a digest reference would send Compose looking for a
+# registry the server cannot reach. The online install checks nothing weaker
+# than a tag either way; Renovate keeps the tags current.
+
 # Its own project name, so it never touches another stack on the same machine
 # that Compose calls localaze.
 name: localaze-selfhosted
 
 services:
   db:
-    image: postgres:17.6-alpine
+    image: postgres:17.12-alpine
     restart: unless-stopped
     environment:
       POSTGRES_DB: localaze
@@ -40,6 +47,7 @@ services:
       WEB_BASE_URL: ${PUBLIC_BASE_URL}
       BILLING_MODE: none
       AUTH_PROVIDERS: ${AUTH_PROVIDERS:-}
+      AUTH_DEV_IDENTITY: ${AUTH_DEV_IDENTITY:-false}
       AUTH_OIDC_ISSUER: ${AUTH_OIDC_ISSUER:-}
       AUTH_OIDC_CLIENT_ID: ${AUTH_OIDC_CLIENT_ID:-}
       AUTH_OIDC_NAME: ${AUTH_OIDC_NAME:-}
@@ -47,7 +55,7 @@ services:
       AUTH_OIDC_REQUIRED_ROLE: ${AUTH_OIDC_REQUIRED_ROLE:-}
       AUTH_OIDC_ROLES_CLAIM: ${AUTH_OIDC_ROLES_CLAIM:-}
       AUTH_OIDC_JWK_SET_URI: ${AUTH_OIDC_JWK_SET_URI:-}
-      PLATFORM_ADMINS: ${PLATFORM_ADMINS:-admin-user}
+      PLATFORM_ADMINS: ${PLATFORM_ADMINS:-}
       LICENCE_KEY: ${LICENCE_KEY:-}
       SPRING_MAIL_HOST: ${SPRING_MAIL_HOST:-}
       SPRING_MAIL_PORT: ${SPRING_MAIL_PORT:-587}
@@ -79,14 +87,32 @@ services:
       BRAND_LOGO_MARK_ASPECT: ${BRAND_LOGO_MARK_ASPECT:-}
       BRAND_LOGO_TINT: ${BRAND_LOGO_TINT:-}
       BRAND_FAVICON_URL: ${BRAND_FAVICON_URL:-}
+      # Who looks after this deployment, shown on the sign-in page:
+      # "name|role|email" entries separated by ";". Unset shows no one.
+      BRAND_MAINTAINERS: ${BRAND_MAINTAINERS:-}
       # An installation of its own opens the app at /, not the product's public
       # landing page.
       BRAND_LANDING_PAGE: ${BRAND_LANDING_PAGE:-false}
+      # The page's Content-Security-Policy lets the app reach this sign-in
+      # server. CSP_CONNECT_SRC adds more origins, space separated.
+      AUTH_OIDC_ISSUER: ${AUTH_OIDC_ISSUER:-}
+      CSP_CONNECT_SRC: ${CSP_CONNECT_SRC:-}
+      # Seconds of Strict-Transport-Security, e.g. 31536000, once the address
+      # is HTTPS for good (browsers remember it). Unset sends none.
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:-}
+      # Your HTTPS proxy's addresses or CIDR ranges, so the client's own
+      # address (from REAL_IP_HEADER, default X-Forwarded-For) is what rate
+      # limits see. Unset trusts no one: every request appears to come from
+      # the proxy.
+      # Passes X-User-Id/X-User-Email to the API only when the API trusts them too.
+      AUTH_DEV_IDENTITY: ${AUTH_DEV_IDENTITY:-false}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      REAL_IP_HEADER: ${REAL_IP_HEADER:-}
 
   # ── bundled sign-in (LZ-103), profile keycloak ──────────────────────────
 
   keycloak-db:
-    image: postgres:17.6-alpine
+    image: postgres:17.12-alpine
     profiles: [keycloak]
     restart: unless-stopped
     environment:
@@ -120,9 +146,17 @@ services:
       KC_HTTP_ENABLED: "true"
       KC_HEALTH_ENABLED: "true"
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      # ./localaze refuses to start the bundled Keycloak while this is empty.
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-}
+      # The admin console is not served on the public address (the web
+      # container passes only the localaze realm). It answers on this machine
+      # only, on KEYCLOAK_ADMIN_PORT; reach it through an SSH tunnel. The master
+      # realm is pointed here too, by ./localaze keycloak-admin.
+      KC_HOSTNAME_ADMIN: http://localhost:${KEYCLOAK_ADMIN_PORT:-8180}/auth
       # Read by the realm file's placeholders on the first start only.
       LOCALAZE_ADDRESS: ${PUBLIC_BASE_URL}
+    ports:
+      - "127.0.0.1:${KEYCLOAK_ADMIN_PORT:-8180}:8080"
     volumes:
       - ./keycloak/realm-localaze.json:/opt/keycloak/data/import/realm-localaze.json:ro
     mem_limit: 1g

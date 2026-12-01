@@ -8,9 +8,18 @@
 # then runs ./localaze install, which asks a few questions. Set
 # LOCALAZE_VERSION=X.Y.Z for a particular version. Nothing here needs root
 # except, perhaps, creating /opt/localaze.
+#
+# The checksums are signed by the pipeline that built the release. With cosign
+# installed (https://docs.sigstore.dev/cosign/system_config/installation/) the
+# signature is checked and a mismatch stops the install; without it only the
+# checksum is checked, and a warning says so. LOCALAZE_REQUIRE_SIGNATURE=1
+# makes a missing cosign stop the install too; LOCALAZE_ALLOW_UNSIGNED=1 lets
+# a release from before signing began install on its checksum alone.
 set -eu
 
 RELEASES="${LOCALAZE_RELEASES:-https://github.com/localaze/self-hosted/releases}"
+# Who may have signed a release: this project's release pipeline on GitLab.
+SIGNER='^https://gitlab\.com/aaset355/localaze//'
 VERSION="${LOCALAZE_VERSION:-}"
 DIR="${LOCALAZE_DIR:-/opt/localaze}"
 
@@ -39,6 +48,20 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 say "Downloading Localaze ${VERSION:-latest}..."
 curl -fsSL -o "$tmp/$name" "$base/$name" || die "could not download $base/$name"
 curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || die "could not download the checksums"
+if command -v cosign >/dev/null && ! curl -fsL -o "$tmp/SHA256SUMS.sigstore.json" "$base/SHA256SUMS.sigstore.json"; then
+  [ "${LOCALAZE_ALLOW_UNSIGNED:-0}" = 1 ] \
+    || die "this release carries no signature (SHA256SUMS.sigstore.json). Releases before signing began have none; LOCALAZE_ALLOW_UNSIGNED=1 installs one on its checksum alone"
+  say "warning: LOCALAZE_ALLOW_UNSIGNED=1: this release is unsigned, so only the checksum is checked."
+elif command -v cosign >/dev/null; then
+  cosign verify-blob --bundle "$tmp/SHA256SUMS.sigstore.json" --certificate-identity-regexp "$SIGNER" \
+    --certificate-oidc-issuer https://gitlab.com "$tmp/SHA256SUMS" >/dev/null 2>&1 \
+    || die "the checksums' signature does not verify: this is not a release Localaze published"
+  say "Signature checked: published by Localaze's release pipeline."
+elif [ "${LOCALAZE_REQUIRE_SIGNATURE:-0}" = 1 ]; then
+  die "cosign is not installed, and LOCALAZE_REQUIRE_SIGNATURE=1 asks for the signature to be checked"
+else
+  say "warning: cosign is not installed, so only the checksum is checked, not who published it."
+fi
 want=$(grep " $name\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
 if command -v sha256sum >/dev/null; then got=$(sha256sum "$tmp/$name" | cut -d' ' -f1); else got=$(shasum -a 256 "$tmp/$name" | cut -d' ' -f1); fi
 [ -n "$want" ] && [ "$want" = "$got" ] || die "the download does not match its checksum"
